@@ -92,7 +92,8 @@ static void ns_prep_nas(const char *ns, int32_t nl, const ns_opt_t *opt, uint8_t
 {
 	int32_t i, l;
 	uint8_t codon;
-	memset(nas, opt->aa20['X'], nl);
+	if (nl <= 0) return;
+	memset(nas, opt->aa20['X'], (size_t)nl);
 	for (i = l = 0, codon = 0; i < nl; ++i) { // generate the real nas[]
 		uint8_t c = opt->nt4[(uint8_t)ns[i]];
 		if (c < 4) {

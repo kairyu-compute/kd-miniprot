@@ -1,6 +1,7 @@
 #include <string.h>
 #include <assert.h>
 #include <stdio.h>
+#include <sys/types.h>
 #include "vizslaprot_io.h"
 #include "mppriv.h"
 #include "kalloc.h"

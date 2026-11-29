@@ -324,8 +324,8 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent, help="Repo root containing test/DPP3-*")
     args = parser.parse_args()
 
-    stock = str(args.stock)
-    vizsla = str(args.vizslaprot)
+    stock = str(args.stock.resolve())
+    vizsla = str(args.vizslaprot.resolve())
 
     # 1. Version check
     vp_ver = run_cmd([vizsla, "--version"])
