@@ -290,10 +290,23 @@ static inline int ns_le_epi32(__m128i a, __m128i b)
 
 static inline __m128i ns_select(__m128i cond, __m128i a, __m128i b)
 {
-#if defined(__ARM_NEON) || defined(__SSE4_1__) // there is an ARM emulation of _mm_blendv_epi8()
+#if defined(__ARM_NEON)
+	/* cond is always a full-lane mask from vcgtq_s16/vcgtq_s32, so skip the extra sign-broadcast shift */
+	return vbslq_u8(cond, a, b);
+#elif defined(__SSE4_1__)
 	return _mm_blendv_epi8(b, a, cond);
 #elif defined(__SSE2__)
 	return _mm_or_si128(_mm_and_si128(a, cond), _mm_andnot_si128(cond, b));
+#endif
+}
+
+static inline __m128i ns_or_bit(__m128i z, __m128i cond, __m128i bit_const)
+{
+#if defined(__ARM_NEON)
+	/* Single AArch64 BSL/BIT instruction when bit_const selects a fresh bit of z */
+	return vbslq_u8(bit_const, cond, z);
+#else
+	return _mm_or_si128(z, _mm_and_si128(cond, bit_const));
 #endif
 }
 
@@ -343,67 +356,118 @@ void ns_global_gs16b(void *km, const char *ns, int32_t nl, const char *as, int32
 	const int32_t ssize = sizeof(ns_int_t), vsize = 16 / ssize;
 	const ns_int_t neg_inf = (ns_int_t)(1 << (8*ssize - 1));
 	NS_GEN_VAR(epi16)
-	NS_GEN_PREPARE(epi16)
+	int32_t prep_limit = nl;
+	r->n_cigar = 0, r->nt_len = nl, r->aa_len = al, r->score = INT32_MIN;
+	if (is_ext && nl > 768) {
+		/* Extension DP almost always x-drops within a few hundred nt; prepare first 512 nt (+16 lookahead) lazily */
+		int32_t prep_nl = 512 + 16;
+		prep_limit = 512;
+		if (opt->flag & NS_F_EXT_LEFT)
+			nas = ns_prep_seq_left(km, ns + (nl - prep_nl), prep_nl, as, al, opt, ss ? ss + (nl - prep_nl) : 0, &aas, &donor, &acceptor);
+		else
+			nas = ns_prep_seq(km, ns, prep_nl, as, al, opt, ss, &aas, &donor, &acceptor);
+	} else {
+		if (opt->flag & NS_F_EXT_LEFT) nas = ns_prep_seq_left(km, ns, nl, as, al, opt, ss, &aas, &donor, &acceptor);
+		else nas = ns_prep_seq(km, ns, nl, as, al, opt, ss, &aas, &donor, &acceptor);
+	}
+	ns_gen_prof(ns_int_t, km, aas, al, opt, neg_inf, &mem_ap, &ap);
+	go = sse_gen(set1, epi16)(opt->go);
+	ge = sse_gen(set1, epi16)(opt->ge);
+	goe= sse_gen(set1, epi16)(opt->go + opt->ge);
+	io = sse_gen(set1, epi16)(opt->io);
+	fs = sse_gen(set1, epi16)(opt->fs);
+	H0 = ns_alloc16(km, (slen + 1) * 5 + slen * 7, &mem_H);
+	H = H0 + 1, H1 = H0 + (slen + 1) + 1, H2 = H0 + (slen + 1) * 2 + 1, H3 = H0 + (slen + 1) * 3 + 1;
+	Hmax = H0 + (slen + 1) * 4 + 1;
+	D = Hmax + slen, D1 = D + slen, D2 = D1 + slen, D3 = D2 + slen;
+	A = D3 + slen, B = A + slen, C = B + slen;
+	if ((opt->flag & NS_F_CIGAR) && !is_ext)
+		tb = ns_alloc16(km, nl * slen, &mem_tb);
 	NS_GEN_INIT1(epi16)
 
 	if (tb == 0) {
 		int32_t max_sc = INT32_MIN, max_sc_log = INT32_MIN, tmp_sc, tmp_sc_log, end_sc, max_i = -1, pen_len = al * 3;
 		for (i = 2; i < nl; ++i) {
 			__m128i max;
+			if (i == prep_limit) {
+				kfree(km, nas);
+				if (opt->flag & NS_F_EXT_LEFT) nas = ns_prep_seq_left(km, ns, nl, as, al, opt, ss, &aas, &donor, &acceptor);
+				else nas = ns_prep_seq(km, ns, nl, as, al, opt, ss, &aas, &donor, &acceptor);
+				prep_limit = nl;
+			}
 			NS_GEN_INIT2(epi16)
-			max = _mm_set1_epi16(neg_inf);
-			for (j = 0; j < slen; ++j) {
-				__m128i h, t, u, v;
-				// H(i-3,j-1) + s(i,j)
-				u = _mm_load_si128(H3 + j - 1);
-				v = _mm_load_si128(S + j);
-				h = _mm_adds_epi16(u, v);
-				// I(i,j) = max{ H(i,j-1) - q, I(i,j-1) } - e
-				t = _mm_subs_epi16(last_h, go);
-				t = _mm_max_epi16(t, I);
-				I = _mm_subs_epi16(t, ge);
-				h = _mm_max_epi16(h, I);
-				// D(i,j) = max{ H(i-3,j) - q, D(i-3,j) } - e
-				u = _mm_load_si128(H3 + j);
-				v = _mm_load_si128(D3 + j);
-				t = _mm_max_epi16(_mm_subs_epi16(u, go), v);
-				t = _mm_subs_epi16(t, gei);
-				_mm_store_si128(D + j, t);
-				h = _mm_max_epi16(h, t);
-				// A(i,j) = max{ H(i-1,j)   - r - d(i-1), A(i-1,j) }
-				u = _mm_subs_epi16(_mm_load_si128(H1 + j), io);
-				v = _mm_load_si128(A + j);
-				t = _mm_subs_epi16(u, dim1);
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(A + j, t);
-				h = _mm_max_epi16(h, _mm_subs_epi16(t, ai));
-				// B(i,j) = max{ H(i-1,j-1) - r - d(i),   B(i-1,j) }
-				u = _mm_subs_epi16(_mm_load_si128(H1 + j - 1), io);
-				v = _mm_load_si128(B + j);
-				t = _mm_subs_epi16(u, di);
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(B + j, t);
-				h = _mm_max_epi16(h, _mm_subs_epi16(t, aim2));
-				// C(i,j) = max{ H(i-1,j-1) - r - d(i+1), C(i-1,j) }
-				v = _mm_load_si128(C + j);
-				t = _mm_subs_epi16(u, dip1);
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(C + j, t);
-				h = _mm_max_epi16(h, _mm_subs_epi16(t, aim1));
-				// H(i-1,j-1)-f and H(i-2,j-1)-f
-				t = _mm_subs_epi16(_mm_load_si128(H1 + j), fs);
-				h = _mm_max_epi16(h, t);
-				t = _mm_subs_epi16(_mm_load_si128(H2 + j), fs);
-				h = _mm_max_epi16(h, t);
-				// H(i-1,j)-f and H(i-2,j)-f
-				t = _mm_subs_epi16(_mm_load_si128(H1 + j - 1), fs);
-				h = _mm_max_epi16(h, t);
-				t = _mm_subs_epi16(_mm_load_si128(H2 + j - 1), fs);
-				h = _mm_max_epi16(h, t);
-				// save H
-				max = _mm_max_epi16(max, h);
-				_mm_store_si128(H + j, h);
-				last_h = h;
+			{
+				__m128i *restrict pH = H;
+				const __m128i *restrict pH1 = H1;
+				const __m128i *restrict pH2 = H2;
+				const __m128i *restrict pH3 = H3;
+				__m128i *restrict pD = D;
+				const __m128i *restrict pD3 = D3;
+				__m128i *restrict pA = A;
+				__m128i *restrict pB = B;
+				__m128i *restrict pC = C;
+				const __m128i *restrict pS = S;
+				__m128i h1_prev = _mm_load_si128(pH1 - 1);
+				__m128i h2_prev = _mm_load_si128(pH2 - 1);
+				__m128i h3_prev = _mm_load_si128(pH3 - 1);
+				max = _mm_set1_epi16(neg_inf);
+				for (j = 0; j < slen; ++j) {
+					__m128i h, t, u, v;
+					__m128i h3_cur = _mm_load_si128(pH3 + j);
+					__m128i h1_cur = _mm_load_si128(pH1 + j);
+					__m128i h2_cur = _mm_load_si128(pH2 + j);
+					// H(i-3,j-1) + s(i,j)
+					v = _mm_load_si128(pS + j);
+					h = _mm_adds_epi16(h3_prev, v);
+					// I(i,j) = max{ H(i,j-1) - q, I(i,j-1) } - e
+					t = _mm_subs_epi16(last_h, go);
+					t = _mm_max_epi16(t, I);
+					I = _mm_subs_epi16(t, ge);
+					h = _mm_max_epi16(h, I);
+					// D(i,j) = max{ H(i-3,j) - q, D(i-3,j) } - e
+					v = _mm_load_si128(pD3 + j);
+					t = _mm_max_epi16(_mm_subs_epi16(h3_cur, go), v);
+					t = _mm_subs_epi16(t, gei);
+					_mm_store_si128(pD + j, t);
+					h = _mm_max_epi16(h, t);
+					// A(i,j) = max{ H(i-1,j)   - r - d(i-1), A(i-1,j) }
+					u = _mm_subs_epi16(h1_cur, io);
+					v = _mm_load_si128(pA + j);
+					t = _mm_subs_epi16(u, dim1);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pA + j, t);
+					h = _mm_max_epi16(h, _mm_subs_epi16(t, ai));
+					// B(i,j) = max{ H(i-1,j-1) - r - d(i),   B(i-1,j) }
+					u = _mm_subs_epi16(h1_prev, io);
+					v = _mm_load_si128(pB + j);
+					t = _mm_subs_epi16(u, di);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pB + j, t);
+					h = _mm_max_epi16(h, _mm_subs_epi16(t, aim2));
+					// C(i,j) = max{ H(i-1,j-1) - r - d(i+1), C(i-1,j) }
+					v = _mm_load_si128(pC + j);
+					t = _mm_subs_epi16(u, dip1);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pC + j, t);
+					h = _mm_max_epi16(h, _mm_subs_epi16(t, aim1));
+					// H(i-1,j-1)-f and H(i-2,j-1)-f
+					t = _mm_subs_epi16(h1_cur, fs);
+					h = _mm_max_epi16(h, t);
+					t = _mm_subs_epi16(h2_cur, fs);
+					h = _mm_max_epi16(h, t);
+					// H(i-1,j)-f and H(i-2,j)-f
+					t = _mm_subs_epi16(h1_prev, fs);
+					h = _mm_max_epi16(h, t);
+					t = _mm_subs_epi16(h2_prev, fs);
+					h = _mm_max_epi16(h, t);
+					// save H and carry H1/H2/H3
+					max = _mm_max_epi16(max, h);
+					_mm_store_si128(pH + j, h);
+					last_h = h;
+					h1_prev = h1_cur;
+					h2_prev = h2_cur;
+					h3_prev = h3_cur;
+				}
 			}
 			I = _mm_max_epi16(_mm_subs_epi16(last_h, goe), _mm_subs_epi16(I, ge));
 			for (k = 0; k < vsize; ++k) { // lazy-F loop
@@ -442,81 +506,106 @@ void ns_global_gs16b(void *km, const char *ns, int32_t nl, const char *as, int32
 			r->nt_len = max_i + 1, r->aa_len = j + 1, r->score = max_sc;
 		}
 	} else {
+		const __m128i c1 = _mm_set1_epi16(1), c2 = _mm_set1_epi16(2), c3 = _mm_set1_epi16(3);
+		const __m128i c4 = _mm_set1_epi16(4), c5 = _mm_set1_epi16(5), c6 = _mm_set1_epi16(6);
+		const __m128i c7 = _mm_set1_epi16(7), c8 = _mm_set1_epi16(8), c9 = _mm_set1_epi16(9);
+		const __m128i cb4 = _mm_set1_epi16(1<<4), cb5 = _mm_set1_epi16(1<<5), cb6 = _mm_set1_epi16(1<<6);
+		const __m128i cb7 = _mm_set1_epi16(1<<7), cb8 = _mm_set1_epi16(1<<8), cb9 = _mm_set1_epi16(1<<9);
 		for (i = 2; i < nl; ++i) {
-			__m128i *tbi = tb + i * slen;
+			__m128i *restrict tbi = tb + i * slen;
 			NS_GEN_INIT2(epi16)
-			for (j = 0; j < slen; ++j) {
-				__m128i h, t, u, v, y, z;
-				// H(i-3,j-1) + s(i,j)
-				y = _mm_setzero_si128();
-				z = _mm_setzero_si128();
-				u = _mm_load_si128(H3 + j - 1);
-				v = _mm_load_si128(S + j);
-				h = _mm_adds_epi16(u, v);
-				// I(i,j) = max{ H(i,j-1) - q, I(i,j-1) } - e
-				t = _mm_subs_epi16(last_h, go);
-				z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(I, t), _mm_set1_epi16(1<<4)));
-				t = _mm_max_epi16(t, I);
-				I = _mm_subs_epi16(t, ge);
-				y = ns_select(_mm_cmpgt_epi16(I, h), _mm_set1_epi16(1), y);
-				h = _mm_max_epi16(h, I);
-				// D(i,j) = max{ H(i-3,j) - q, D(i-3,j) } - e
-				u = _mm_subs_epi16(_mm_load_si128(H3 + j), go);
-				v = _mm_load_si128(D3 + j);
-				z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(v, u), _mm_set1_epi16(1<<5)));
-				t = _mm_max_epi16(u, v);
-				t = _mm_subs_epi16(t, gei);
-				_mm_store_si128(D + j, t);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(2), y);
-				h = _mm_max_epi16(h, t);
-				// A(i,j) = max{ H(i-1,j)   - r - d(i-1), A(i-1,j) }
-				u = _mm_subs_epi16(_mm_load_si128(H1 + j), io);
-				v = _mm_load_si128(A + j);
-				t = _mm_subs_epi16(u, dim1);
-				z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(v, t), _mm_set1_epi16(1<<6)));
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(A + j, t);
-				t = _mm_subs_epi16(t, ai);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(3), y);
-				h = _mm_max_epi16(h, t);
-				// B(i,j) = max{ H(i-1,j-1) - r - d(i),   B(i-1,j) }
-				u = _mm_subs_epi16(_mm_load_si128(H1 + j - 1), io);
-				v = _mm_load_si128(B + j);
-				t = _mm_subs_epi16(u, di);
-				z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(v, t), _mm_set1_epi16(1<<7)));
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(B + j, t);
-				t = _mm_subs_epi16(t, aim2);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(4), y);
-				h = _mm_max_epi16(h, t);
-				// C(i,j) = max{ H(i-1,j-1) - r - d(i+1), C(i-1,j) }
-				v = _mm_load_si128(C + j);
-				t = _mm_subs_epi16(u, dip1);
-				z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(v, t), _mm_set1_epi16(1<<8)));
-				t = _mm_max_epi16(t, v);
-				_mm_store_si128(C + j, t);
-				t = _mm_subs_epi16(t, aim1);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(5), y);
-				h = _mm_max_epi16(h, t);
-				// H(i-1,j-1)-f and H(i-2,j-1)-f
-				t = _mm_subs_epi16(_mm_load_si128(H1 + j), fs);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(6), y);
-				h = _mm_max_epi16(h, t);
-				t = _mm_subs_epi16(_mm_load_si128(H2 + j), fs);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(7), y);
-				h = _mm_max_epi16(h, t);
-				// H(i-1,j)-f and H(i-2,j)-f
-				t = _mm_subs_epi16(_mm_load_si128(H1 + j - 1), fs);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(8), y);
-				h = _mm_max_epi16(h, t);
-				t = _mm_subs_epi16(_mm_load_si128(H2 + j - 1), fs);
-				y = ns_select(_mm_cmpgt_epi16(t, h), _mm_set1_epi16(9), y);
-				h = _mm_max_epi16(h, t);
-				// save H and traceback
-				z = _mm_or_si128(z, y);
-				_mm_store_si128(tbi + j, z);
-				_mm_store_si128(H + j, h);
-				last_h = h;
+			{
+				__m128i *restrict pH = H;
+				const __m128i *restrict pH1 = H1;
+				const __m128i *restrict pH2 = H2;
+				const __m128i *restrict pH3 = H3;
+				__m128i *restrict pD = D;
+				const __m128i *restrict pD3 = D3;
+				__m128i *restrict pA = A;
+				__m128i *restrict pB = B;
+				__m128i *restrict pC = C;
+				const __m128i *restrict pS = S;
+				__m128i h1_prev = _mm_load_si128(pH1 - 1);
+				__m128i h2_prev = _mm_load_si128(pH2 - 1);
+				__m128i h3_prev = _mm_load_si128(pH3 - 1);
+				for (j = 0; j < slen; ++j) {
+					__m128i h, t, u, v, y, z;
+					__m128i h3_cur = _mm_load_si128(pH3 + j);
+					__m128i h1_cur = _mm_load_si128(pH1 + j);
+					__m128i h2_cur = _mm_load_si128(pH2 + j);
+					// H(i-3,j-1) + s(i,j)
+					y = _mm_setzero_si128();
+					z = _mm_setzero_si128();
+					v = _mm_load_si128(pS + j);
+					h = _mm_adds_epi16(h3_prev, v);
+					// I(i,j) = max{ H(i,j-1) - q, I(i,j-1) } - e
+					t = _mm_subs_epi16(last_h, go);
+					z = ns_or_bit(z, _mm_cmpgt_epi16(I, t), cb4);
+					t = _mm_max_epi16(t, I);
+					I = _mm_subs_epi16(t, ge);
+					y = ns_select(_mm_cmpgt_epi16(I, h), c1, y);
+					h = _mm_max_epi16(h, I);
+					// D(i,j) = max{ H(i-3,j) - q, D(i-3,j) } - e
+					u = _mm_subs_epi16(h3_cur, go);
+					v = _mm_load_si128(pD3 + j);
+					z = ns_or_bit(z, _mm_cmpgt_epi16(v, u), cb5);
+					t = _mm_max_epi16(u, v);
+					t = _mm_subs_epi16(t, gei);
+					_mm_store_si128(pD + j, t);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c2, y);
+					h = _mm_max_epi16(h, t);
+					// A(i,j) = max{ H(i-1,j)   - r - d(i-1), A(i-1,j) }
+					u = _mm_subs_epi16(h1_cur, io);
+					v = _mm_load_si128(pA + j);
+					t = _mm_subs_epi16(u, dim1);
+					z = ns_or_bit(z, _mm_cmpgt_epi16(v, t), cb6);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pA + j, t);
+					t = _mm_subs_epi16(t, ai);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c3, y);
+					h = _mm_max_epi16(h, t);
+					// B(i,j) = max{ H(i-1,j-1) - r - d(i),   B(i-1,j) }
+					u = _mm_subs_epi16(h1_prev, io);
+					v = _mm_load_si128(pB + j);
+					t = _mm_subs_epi16(u, di);
+					z = ns_or_bit(z, _mm_cmpgt_epi16(v, t), cb7);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pB + j, t);
+					t = _mm_subs_epi16(t, aim2);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c4, y);
+					h = _mm_max_epi16(h, t);
+					// C(i,j) = max{ H(i-1,j-1) - r - d(i+1), C(i-1,j) }
+					v = _mm_load_si128(pC + j);
+					t = _mm_subs_epi16(u, dip1);
+					z = ns_or_bit(z, _mm_cmpgt_epi16(v, t), cb8);
+					t = _mm_max_epi16(t, v);
+					_mm_store_si128(pC + j, t);
+					t = _mm_subs_epi16(t, aim1);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c5, y);
+					h = _mm_max_epi16(h, t);
+					// H(i-1,j-1)-f and H(i-2,j-1)-f
+					t = _mm_subs_epi16(h1_cur, fs);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c6, y);
+					h = _mm_max_epi16(h, t);
+					t = _mm_subs_epi16(h2_cur, fs);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c7, y);
+					h = _mm_max_epi16(h, t);
+					// H(i-1,j)-f and H(i-2,j)-f
+					t = _mm_subs_epi16(h1_prev, fs);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c8, y);
+					h = _mm_max_epi16(h, t);
+					t = _mm_subs_epi16(h2_prev, fs);
+					y = ns_select(_mm_cmpgt_epi16(t, h), c9, y);
+					h = _mm_max_epi16(h, t);
+					// save H and traceback
+					z = _mm_or_si128(z, y);
+					_mm_store_si128(tbi + j, z);
+					_mm_store_si128(pH + j, h);
+					last_h = h;
+					h1_prev = h1_cur;
+					h2_prev = h2_cur;
+					h3_prev = h3_cur;
+				}
 			}
 			I = _mm_max_epi16(_mm_subs_epi16(last_h, goe), _mm_subs_epi16(I, ge));
 			for (k = 0; k < vsize; ++k) { // lazy-F loop
@@ -525,7 +614,7 @@ void ns_global_gs16b(void *km, const char *ns, int32_t nl, const char *as, int32
 					__m128i h, z;
 					z = _mm_load_si128(tbi + j);
 					h = _mm_load_si128(H + j);
-					z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(I, h), _mm_set1_epi16(1<<9)));
+					z = _mm_or_si128(z, _mm_and_si128(_mm_cmpgt_epi16(I, h), cb9));
 					h = _mm_max_epi16(h, I);
 					_mm_store_si128(tbi + j, z);
 					_mm_store_si128(H + j, h);

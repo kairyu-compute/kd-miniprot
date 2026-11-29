@@ -59,11 +59,18 @@ void mp_sketch_clean_orf(void *km, const uint8_t *seq, int64_t st, int64_t en, i
 	}
 }
 
-void mp_sketch_nt4(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len, int32_t kmer, int32_t mod_bit, int32_t bbit, int64_t boff, mp64_v *a)
+void mp_sketch_nt4_core(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len, int32_t kmer, int32_t mod_bit, int32_t bbit, int64_t boff, int32_t do_sort_dedup, mp64_v *a)
 {
 	uint8_t codon, p, q;
-	int64_t i, j, l, e[3], k[3];
-	kv_resize(uint64_t, km, *a, len>>2);
+	int64_t i, j, l, e[3], k[3], init_cap;
+	if (mod_bit <= 0) {
+		init_cap = len + 64;
+	} else {
+		int32_t sh = mod_bit < 20 ? mod_bit : 20;
+		init_cap = (len >> (sh + 1)) + (len >> (sh + 3)) + 256;
+	}
+	if (init_cap < 256) init_cap = 256;
+	kv_resize(uint64_t, km, *a, init_cap);
 	a->n = 0;
 	for (p = 0; p < 3; ++p)
 		e[p] = -1, k[p] = 0;
@@ -91,10 +98,15 @@ void mp_sketch_nt4(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len
 	for (p = 0; p < 3; ++p)
 		if (k[p] >= min_aa_len)
 			mp_sketch_clean_orf(km, seq, e[p] + 1 - k[p] * 3, e[p] + 1, kmer, mod_bit, bbit, boff, a);
-	if (a->n <= 1) return; // the following loop doesn't work when a->n == 0
+	if (!do_sort_dedup || a->n <= 1) return; // the following loop doesn't work when a->n == 0
 	radix_sort_mp64(a->a, a->a + a->n);
 	for (i = 1, j = 0; i < a->n; ++i) // squeeze out identical entries
 		if (a->a[j] != a->a[i])
 			a->a[++j] = a->a[i];
 	a->n = ++j;
+}
+
+void mp_sketch_nt4(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len, int32_t kmer, int32_t mod_bit, int32_t bbit, int64_t boff, mp64_v *a)
+{
+	mp_sketch_nt4_core(km, seq, len, min_aa_len, kmer, mod_bit, bbit, boff, 1, a);
 }

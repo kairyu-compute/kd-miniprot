@@ -1,4 +1,10 @@
-.*.swp
 *.o
 *.a
-Makefile.bak
+*.dSYM/
+*.mpi
+miniprot
+vizslaprot
+miniprot-lite
+__pycache__/
+.pytest_cache/
+*~

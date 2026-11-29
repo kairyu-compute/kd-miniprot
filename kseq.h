@@ -115,11 +115,11 @@ typedef struct __kstring_t {
 				} else break; \
 			} \
 			if (delimiter == KS_SEP_LINE) { \
-				for (i = ks->begin; i < ks->end; ++i) \
-					if (ks->buf[i] == '\n') break; \
+				unsigned char *sep = (unsigned char*)memchr(ks->buf + ks->begin, '\n', (size_t)(ks->end - ks->begin)); \
+				i = sep ? (int)(sep - ks->buf) : ks->end; \
 			} else if (delimiter > KS_SEP_MAX) { \
-				for (i = ks->begin; i < ks->end; ++i) \
-					if (ks->buf[i] == delimiter) break; \
+				unsigned char *sep = (unsigned char*)memchr(ks->buf + ks->begin, delimiter, (size_t)(ks->end - ks->begin)); \
+				i = sep ? (int)(sep - ks->buf) : ks->end; \
 			} else if (delimiter == KS_SEP_SPACE) { \
 				for (i = ks->begin; i < ks->end; ++i) \
 					if (isspace(ks->buf[i])) break; \
@@ -239,7 +239,7 @@ typedef struct __kstring_t {
 	} kseq_t;
 
 #define KSEQ_INIT2(SCOPE, type_t, __read) \
-	KSTREAM_INIT2(SCOPE, type_t, __read, 16384) \
+	KSTREAM_INIT2(SCOPE, type_t, __read, 65536) \
 	__KSEQ_TYPE(type_t) \
 	__KSEQ_BASIC(SCOPE, type_t) \
 	__KSEQ_READ(SCOPE)

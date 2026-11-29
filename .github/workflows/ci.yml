@@ -1,0 +1,74 @@
+name: VizslaProt CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+
+jobs:
+  build-and-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential pkg-config zlib1g-dev libdeflate-dev python3
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew list libdeflate >/dev/null 2>&1 || brew install libdeflate
+          brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
+
+      - name: Build stock miniprot v0.18 baseline from pinned upstream commit
+        run: |
+          mkdir -p /tmp/stock-miniprot-src
+          git archive 671db243f964a68bd724af11cd9964d840f29c43 | tar -x -C /tmp/stock-miniprot-src
+          make -C /tmp/stock-miniprot-src -j4
+          /tmp/stock-miniprot-src/miniprot --version
+
+      - name: Build VizslaProt 0.1.0rc1 with libdeflate
+        run: |
+          make clean
+          make -j4 all miniprot-lite
+          ./vizslaprot --version
+          ./miniprot --version
+
+      - name: Verify libdeflate linkage
+        run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            otool -L ./vizslaprot
+            otool -L ./vizslaprot | grep -i deflate
+          else
+            ldd ./vizslaprot
+            ldd ./vizslaprot | grep -i deflate
+          fi
+
+      - name: Run differential parity and exon/intron/frame accuracy suite
+        run: |
+          python3 tests/ci_vizslaprot_parity.py \
+            --stock /tmp/stock-miniprot-src/miniprot \
+            --vizslaprot ./vizslaprot
+
+      - name: Verify fallback build with HAVE_LIBDEFLATE=0
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=0 vizslaprot
+          ./vizslaprot --gff -t 2 test/DPP3-hs.gen.fa.gz test/DPP3-mm.pep.fa.gz > /tmp/vp_nodeflate.gff
+          /tmp/stock-miniprot-src/miniprot --gff -t 2 test/DPP3-hs.gen.fa.gz test/DPP3-mm.pep.fa.gz > /tmp/st_nodeflate.gff
+          diff -u /tmp/st_nodeflate.gff /tmp/vp_nodeflate.gff

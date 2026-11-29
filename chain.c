@@ -178,34 +178,107 @@ uint64_t *mp_chain(int32_t max_dist_x, int32_t max_dist_y, int32_t bw, int32_t m
 	KCALLOC(km, t, n);
 
 	// fill the score and backtrack arrays
-	for (i = 0; i < n; ++i) {
-		int64_t max_j = -1;
-		int32_t max_f = kmer, n_skip = 0;
-		while (st < i && ((a[i]>>32) - (a[st]>>32)) << bbit > max_dist_x) ++st;
-		if (hi >= 0 && hi >= st) { // a heuristic to rescue some missing optimal chains due to max_skip
-			int32_t sc;
-			sc = hf + comput_sc(a[i], a[hi], max_dist_x, max_dist_y, bw, chn_ceof_log, is_spliced, bbit, kmer);
-			if (sc > max_f) max_f = sc, max_j = hi;
-		} else hf = 0, hi = -1;
-		if (i - st > max_iter) st = i - max_iter;
-		for (j = i - 1; j >= st; --j) {
-			int32_t sc;
-			sc = comput_sc(a[i], a[j], max_dist_x, max_dist_y, bw, chn_ceof_log, is_spliced, bbit, kmer);
-			if (sc == INT32_MIN) continue;
-			sc += f[j];
-			if (sc > max_f) {
-				max_f = sc, max_j = j;
-				if (n_skip > 0) --n_skip;
-			} else if (t[j] == (int32_t)i) {
-				if (++n_skip > max_skip)
-					break;
+	if (bbit > 0) {
+		const int32_t bs = 1 << bbit;
+		for (i = 0; i < n; ++i) {
+			uint64_t ai = a[i];
+			uint64_t ai_x = ai >> 32;
+			int32_t ai_y = (int32_t)ai;
+			int64_t max_j = -1;
+			int32_t max_f = kmer, n_skip = 0;
+			while (st < i && (ai_x - (a[st] >> 32)) << bbit > (uint64_t)max_dist_x) ++st;
+			if (hi >= 0 && hi >= st) {
+				int32_t sc = hf + comput_sc(ai, a[hi], max_dist_x, max_dist_y, bw, chn_ceof_log, is_spliced, bbit, kmer);
+				if (sc > max_f) max_f = sc, max_j = hi;
+			} else hf = 0, hi = -1;
+			if (i - st > max_iter) st = i - max_iter;
+			for (j = i - 1; j >= st; --j) {
+				uint64_t aj = a[j];
+				int32_t dq = ai_y - (int32_t)aj, dq3, dr3, dd, sc, dd_signed;
+				if (dq <= 0 || dq > max_dist_y) continue;
+				dq3 = dq * 3;
+				if (dq3 > max_dist_x) continue;
+				dr3 = (int32_t)((ai_x - (aj >> 32)) << bbit);
+				if (dq3 >= dr3 - bs && dq3 <= dr3 + bs) dd = dd_signed = 0;
+				else if (dq3 < dr3 - bs) dd = dr3 - bs - dq3, dd_signed = -dd;
+				else dd = dq3 - (dr3 + bs), dd_signed = dd;
+				if (dd > bw) continue;
+				sc = kmer < dq? kmer : dq;
+				if (dd > 0) {
+					float lin_pen = (float)dd * .33334f;
+					float log_pen = dd >= 2? chn_ceof_log * (mp_log2(dd + 1) - 1.0f) + 1.0f : (float)dd;
+					if (is_spliced && dd_signed < 0) sc -= (int)(lin_pen < log_pen? lin_pen : log_pen);
+					else sc -= (int)(lin_pen + log_pen);
+				}
+				if (ai_x == (aj >> 32) && dd == 0) sc += MP_BLOCK_BONUS;
+				sc += f[j];
+				if (sc > max_f) {
+					max_f = sc, max_j = j;
+					if (n_skip > 0) --n_skip;
+				} else if (t[j] == (int32_t)i) {
+					if (++n_skip > max_skip)
+						break;
+				}
+				if (p[j] >= 0) t[p[j]] = i;
 			}
-			if (p[j] >= 0) t[p[j]] = i;
+			f[i] = max_f, p[i] = max_j;
+			v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f;
+			if (mmax_f < max_f) mmax_f = max_f;
+			if (hf < max_f) hf = max_f, hi = i;
 		}
-		f[i] = max_f, p[i] = max_j;
-		v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f; // v[] keeps the peak score up to i; f[] is the score ending at i, not always the peak
-		if (mmax_f < max_f) mmax_f = max_f;
-		if (hf < max_f) hf = max_f, hi = i;
+	} else {
+		for (i = 0; i < n; ++i) {
+			uint64_t ai = a[i];
+			uint64_t ai_x = ai >> 32;
+			int32_t ai_y = (int32_t)ai;
+			int64_t max_j = -1;
+			int32_t max_f = kmer, n_skip = 0;
+			while (st < i && (ai_x - (a[st] >> 32)) > (uint64_t)max_dist_x) ++st;
+			if (hi >= 0 && hi >= st) {
+				int32_t sc = hf + comput_sc(ai, a[hi], max_dist_x, max_dist_y, bw, chn_ceof_log, is_spliced, 0, kmer);
+				if (sc > max_f) max_f = sc, max_j = hi;
+			} else hf = 0, hi = -1;
+			if (i - st > max_iter) st = i - max_iter;
+			for (j = i - 1; j >= st; --j) {
+				uint64_t aj = a[j];
+				int32_t dq = ai_y - (int32_t)aj, dq3, dr3, dd, sc, dd_signed;
+				if (dq <= 0 || dq > max_dist_y) continue;
+				dq3 = dq * 3;
+				if (dq3 > max_dist_x) continue;
+				dr3 = (int32_t)(ai_x - (aj >> 32));
+				if (dr3 == 0) continue;
+				dd = dr3 > dq3? dr3 - dq3 : dq3 - dr3;
+				if (dd > bw) continue;
+				dd_signed = dq3 - dr3;
+				if (kmer <= dq && kmer * 3 <= dr3) {
+					sc = kmer;
+				} else {
+					int32_t dr = dr3 / 3, q = dr3 - dr * 3;
+					int32_t dg = dr < dq? dr : dq;
+					sc = dg < kmer? dg : kmer;
+					if (q != 0) --sc;
+				}
+				if (dd > 0) {
+					float lin_pen = (float)dd * .33334f;
+					float log_pen = dd >= 2? chn_ceof_log * (mp_log2(dd + 1) - 1.0f) + 1.0f : (float)dd;
+					if (is_spliced && dd_signed < 0) sc -= (int)(lin_pen < log_pen? lin_pen : log_pen);
+					else sc -= (int)(lin_pen + log_pen);
+				}
+				sc += f[j];
+				if (sc > max_f) {
+					max_f = sc, max_j = j;
+					if (n_skip > 0) --n_skip;
+				} else if (t[j] == (int32_t)i) {
+					if (++n_skip > max_skip)
+						break;
+				}
+				if (p[j] >= 0) t[p[j]] = i;
+			}
+			f[i] = max_f, p[i] = max_j;
+			v[i] = max_j >= 0 && v[max_j] > max_f? v[max_j] : max_f;
+			if (mmax_f < max_f) mmax_f = max_f;
+			if (hf < max_f) hf = max_f, hi = i;
+		}
 	}
 
 	u = mp_chain_backtrack(km, n, f, p, v, t, min_cnt, min_sc, max_drop, &n_u, &n_v);

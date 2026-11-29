@@ -1,12 +1,19 @@
 #include <string.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <stdio.h>
 #include <fcntl.h>
-#include <zlib.h>
+#include <unistd.h>
 #include "mppriv.h"
 #include "kalloc.h"
 #include "kvec-km.h"
 #include "kthread.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MP_PREFETCH_RW(addr) __builtin_prefetch((addr), 1, 1)
+#else
+#define MP_PREFETCH_RW(addr) ((void)0)
+#endif
 
 uint32_t *mp_idx_boff(const mp_ntdb_t *db, int32_t bbit, uint32_t *n_boff)
 {
@@ -45,7 +52,6 @@ int32_t mp_idx_block2pos(const mp_idx_t *mi, uint32_t b)
 
 typedef struct {
 	const mp_idx_t *mi;
-	void **km, **km_tmp;
 	mp64_v *a;
 } worker_aux_t;
 
@@ -54,54 +60,199 @@ static void build_worker(void *data, long j, int tid)
 	worker_aux_t *aux = (worker_aux_t*)data;
 	const mp_ntdb_t *nt = aux->mi->nt;
 	const mp_idxopt_t *io = &aux->mi->opt;
-	void *km = aux->km[tid], *km_tmp = aux->km_tmp[tid];
 	int64_t len;
 	uint8_t *seq;
 	mp64_v a = {0,0,0};
-	seq = Kmalloc(km_tmp, uint8_t, nt->ctg[j>>1].len);
+	(void)tid;
+	seq = (uint8_t*)malloc((size_t)nt->ctg[j>>1].len);
 	len = mp_ntseq_get(nt, j>>1, 0, -1, j&1, seq);
-	mp_sketch_nt4(km_tmp, seq, len, io->min_aa_len, io->kmer, io->mod_bit, io->bbit, aux->mi->bo[j], &a);
-	aux->a[j].m = aux->a[j].n = a.n;
-	aux->a[j].a = Kmalloc(km, uint64_t, a.n);
-	memcpy(aux->a[j].a, a.a, a.n * sizeof(uint64_t));
-	kfree(km_tmp, a.a);
-	kfree(km_tmp, seq);
-}
-
-static void build_bidx(const mp_idxopt_t *io, mp_idx_t *mi, const mp64_v *a)
-{
-	int32_t i, j, n_a = mi->nt->n_ctg * 2;
-	int64_t tmp;
-	uint32_t n_kmer;
-	n_kmer = mp_n_bucket(io);
-	mi->ki = Kcalloc(0, int64_t, n_kmer);
-	for (i = 0; i < n_a; ++i) { // count
-		const mp64_v *b = &a[i];
-		for (j = 0; j < b->n; ++j)
-			++mi->ki[b->a[j]>>32];
-	}
-	for (i = 0, mi->n_kb = 0; i < n_kmer; ++i)
-		mi->n_kb += mi->ki[i], mi->ki[i] = mi->n_kb - mi->ki[i];
-	mi->kb = Kmalloc(0, uint32_t, mi->n_kb);
-	for (i = 0; i < n_a; ++i) {
-		const mp64_v *b = &a[i];
-		for (j = 0; j < b->n; ++j)
-			mi->kb[mi->ki[b->a[j]>>32]++] = (uint32_t)b->a[j];
-	}
-	for (i = 0, tmp = 0; i < n_kmer; ++i) {
-		int64_t t = tmp;
-		tmp = mi->ki[i], mi->ki[i] -= tmp - t;
+	mp_sketch_nt4(0, seq, len, io->min_aa_len, io->kmer, io->mod_bit, io->bbit, aux->mi->bo[j], &a);
+	free(seq);
+	if (a.n > 0) {
+		uint64_t *trimmed = (uint64_t*)realloc(a.a, (size_t)a.n * sizeof(uint64_t));
+		aux->a[j].a = trimmed ? trimmed : a.a;
+		aux->a[j].m = aux->a[j].n = a.n;
+	} else {
+		free(a.a);
+		aux->a[j].a = 0;
+		aux->a[j].m = aux->a[j].n = 0;
 	}
 }
 
-mp_idx_t *mp_idx_build(const char *fn, const mp_idxopt_t *io, int32_t n_threads)
+static int32_t bidx_lower_bound(const uint64_t *arr, int32_t n, uint32_t target_kmer)
 {
-	mp_ntdb_t *nt;
+	int32_t lo = 0, hi = n;
+	while (lo < hi) {
+		int32_t mid = lo + ((hi - lo) >> 1);
+		if ((uint32_t)(arr[mid] >> 32) < target_kmer) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+typedef struct {
+	mp_idx_t *mi;
+	const mp64_v *a;
+	int32_t n_a;
+	int32_t n_part;
+	uint32_t *k_bounds;  /* n_part + 1 entries */
+	int32_t *splits;     /* n_a * (n_part + 1) entries */
+	int64_t *part_tot;   /* n_part entries */
+	int64_t *part_base;  /* n_part entries */
+} bidx_par_t;
+
+static void bidx_count_worker(void *data, long p, int tid)
+{
+	bidx_par_t *bp = (bidx_par_t*)data;
+	int64_t *ki = bp->mi->ki;
+	uint32_t k0 = bp->k_bounds[p], k1 = bp->k_bounds[p + 1], k;
+	int32_t c, stride = bp->n_part + 1;
+	int64_t tot = 0;
+	(void)tid;
+
+	memset(ki + k0, 0, (size_t)(k1 - k0) * sizeof(int64_t));
+	for (c = 0; c < bp->n_a; ++c) {
+		const uint64_t *arr = bp->a[c].a;
+		int32_t lo = bp->splits[c * stride + p];
+		int32_t hi = bp->splits[c * stride + p + 1];
+		int32_t j;
+		for (j = lo; j < hi; ++j) {
+			if (j + 16 < hi) MP_PREFETCH_RW(&ki[arr[j + 16] >> 32]);
+			++ki[arr[j] >> 32];
+		}
+	}
+	for (k = k0; k < k1; ++k) {
+		int64_t cnt = ki[k];
+		ki[k] = tot;
+		tot += cnt;
+	}
+	bp->part_tot[p] = tot;
+}
+
+static void bidx_scatter_worker(void *data, long p, int tid)
+{
+	bidx_par_t *bp = (bidx_par_t*)data;
+	int64_t *ki = bp->mi->ki;
+	uint32_t *kb = bp->mi->kb;
+	uint32_t k0 = bp->k_bounds[p], k1 = bp->k_bounds[p + 1], k;
+	int32_t c, stride = bp->n_part + 1;
+	int64_t base = bp->part_base[p], tmp;
+	(void)tid;
+
+	if (base > 0) {
+		for (k = k0; k < k1; ++k)
+			ki[k] += base;
+	}
+	if (bp->part_tot[p] > 0) {
+		for (c = 0; c < bp->n_a; ++c) {
+			const uint64_t *arr = bp->a[c].a;
+			int32_t lo = bp->splits[c * stride + p];
+			int32_t hi = bp->splits[c * stride + p + 1];
+			int32_t j;
+			for (j = lo; j < hi; ++j) {
+				if (j + 16 < hi) MP_PREFETCH_RW(&ki[arr[j + 16] >> 32]);
+				kb[ki[arr[j] >> 32]++] = (uint32_t)arr[j];
+			}
+		}
+		tmp = base;
+		for (k = k0; k < k1; ++k) {
+			int64_t t = tmp;
+			tmp = ki[k];
+			ki[k] = t;
+		}
+	}
+}
+
+static void build_bidx(const mp_idxopt_t *io, mp_idx_t *mi, mp64_v *a, int32_t n_threads)
+{
+	int32_t i, n_a = mi->nt->n_ctg * 2;
+	uint32_t n_kmer = mp_n_bucket(io);
+
+	if (n_threads > 1 && n_kmer >= 65536 && n_a > 0) {
+		int32_t n_part = n_threads < 32 ? n_threads : 32;
+		int32_t p, c, stride = n_part + 1;
+		bidx_par_t bp;
+
+		mi->ki = Kmalloc(0, int64_t, n_kmer);
+		bp.mi = mi;
+		bp.a = a;
+		bp.n_a = n_a;
+		bp.n_part = n_part;
+		bp.k_bounds = Kmalloc(0, uint32_t, n_part + 1);
+		bp.splits = Kmalloc(0, int32_t, (int64_t)n_a * stride);
+		bp.part_tot = Kcalloc(0, int64_t, n_part);
+		bp.part_base = Kcalloc(0, int64_t, n_part);
+
+		for (p = 0; p < n_part; ++p)
+			bp.k_bounds[p] = (uint32_t)(((uint64_t)n_kmer * (uint64_t)p) / (uint64_t)n_part);
+		bp.k_bounds[n_part] = n_kmer;
+
+		for (c = 0; c < n_a; ++c) {
+			bp.splits[c * stride + 0] = 0;
+			for (p = 1; p < n_part; ++p)
+				bp.splits[c * stride + p] = bidx_lower_bound(a[c].a, a[c].n, bp.k_bounds[p]);
+			bp.splits[c * stride + n_part] = a[c].n;
+		}
+
+		kt_for(n_part, bidx_count_worker, &bp, n_part);
+		mi->n_kb = 0;
+		for (p = 0; p < n_part; ++p) {
+			bp.part_base[p] = mi->n_kb;
+			mi->n_kb += bp.part_tot[p];
+		}
+		mi->kb = Kmalloc(0, uint32_t, mi->n_kb > 0 ? mi->n_kb : 1);
+		kt_for(n_part, bidx_scatter_worker, &bp, n_part);
+
+		for (c = 0; c < n_a; ++c) {
+			free(a[c].a);
+			a[c].a = 0;
+		}
+		free(bp.k_bounds);
+		free(bp.splits);
+		free(bp.part_tot);
+		free(bp.part_base);
+		return;
+	}
+
+	/* Single-threaded or small-table path with incremental free of a[i] */
+	{
+		int32_t j;
+		int64_t tmp;
+		uint32_t k;
+		mi->ki = Kcalloc(0, int64_t, n_kmer);
+		for (i = 0; i < n_a; ++i) {
+			const mp64_v *b = &a[i];
+			for (j = 0; j < b->n; ++j) {
+				if (j + 16 < b->n) MP_PREFETCH_RW(&mi->ki[b->a[j + 16] >> 32]);
+				++mi->ki[b->a[j] >> 32];
+			}
+		}
+		for (k = 0, mi->n_kb = 0; k < n_kmer; ++k)
+			mi->n_kb += mi->ki[k], mi->ki[k] = mi->n_kb - mi->ki[k];
+		mi->kb = Kmalloc(0, uint32_t, mi->n_kb > 0 ? mi->n_kb : 1);
+		for (i = 0; i < n_a; ++i) {
+			mp64_v *b = &a[i];
+			for (j = 0; j < b->n; ++j) {
+				if (j + 16 < b->n) MP_PREFETCH_RW(&mi->ki[b->a[j + 16] >> 32]);
+				mi->kb[mi->ki[b->a[j] >> 32]++] = (uint32_t)b->a[j];
+			}
+			free(b->a);
+			b->a = 0;
+		}
+		for (k = 0, tmp = 0; k < n_kmer; ++k) {
+			int64_t t = tmp;
+			tmp = mi->ki[k];
+			mi->ki[k] = t;
+		}
+	}
+}
+
+mp_idx_t *mp_idx_build_from_nt(mp_ntdb_t *nt, const mp_idxopt_t *io, int32_t n_threads)
+{
 	mp_idx_t *mi;
 	worker_aux_t aux;
-	int32_t i;
+	int32_t nt_use = n_threads > 1 ? n_threads : 1;
 
-	nt = mp_ntseq_read(fn);
 	if (nt == 0) return 0;
 
 	mi = Kcalloc(0, mp_idx_t, 1);
@@ -109,30 +260,28 @@ mp_idx_t *mp_idx_build(const char *fn, const mp_idxopt_t *io, int32_t n_threads)
 	mi->nt = nt;
 	mi->bo = mp_idx_boff(mi->nt, io->bbit, &mi->n_block);
 	if (mp_verbose >= 3)
-		fprintf(stderr, "[M::%s@%.3f*%.2f] %d blocks\n", __func__, mp_realtime(), mp_percent_cpu(), mi->n_block);
+		fprintf(stderr, "[M::%s@%.3f*%.2f] %d blocks\n", "mp_idx_build", mp_realtime(), mp_percent_cpu(), mi->n_block);
 
 	memset(&aux, 0, sizeof(aux));
 	aux.mi = mi;
-	aux.km = Kcalloc(0, void*, n_threads);
-	aux.km_tmp = Kcalloc(0, void*, n_threads);
 	aux.a = Kcalloc(0, mp64_v, nt->n_ctg * 2);
-	for (i = 0; i < n_threads; ++i) {
-		aux.km[i] = km_init();
-		aux.km_tmp[i] = km_init();
-	}
-	kt_for(n_threads, build_worker, &aux, nt->n_ctg * 2);
-	if (mp_verbose >= 3)
-		fprintf(stderr, "[M::%s@%.3f*%.2f] collected syncmers\n", __func__, mp_realtime(), mp_percent_cpu());
-	build_bidx(io, mi, aux.a);
-	if (mp_verbose >= 3)
-		fprintf(stderr, "[M::%s@%.3f*%.2f] %ld kmer-block pairs\n", __func__, mp_realtime(), mp_percent_cpu(), (long)mi->n_kb);
+	kt_for(nt_use, build_worker, &aux, nt->n_ctg * 2);
 
-	for (i = 0; i < n_threads; ++i) {
-		km_destroy(aux.km[i]);
-		km_destroy(aux.km_tmp[i]);
-	}
-	free(aux.a); free(aux.km);
+	if (mp_verbose >= 3)
+		fprintf(stderr, "[M::%s@%.3f*%.2f] collected syncmers\n", "mp_idx_build", mp_realtime(), mp_percent_cpu());
+	build_bidx(io, mi, aux.a, nt_use);
+	if (mp_verbose >= 3)
+		fprintf(stderr, "[M::%s@%.3f*%.2f] %ld kmer-block pairs\n", "mp_idx_build", mp_realtime(), mp_percent_cpu(), (long)mi->n_kb);
+
+	free(aux.a);
 	return mi;
+}
+
+mp_idx_t *mp_idx_build(const char *fn, const mp_idxopt_t *io, int32_t n_threads)
+{
+	mp_ntdb_t *nt = mp_ntseq_read(fn);
+	if (nt == 0) return 0;
+	return mp_idx_build_from_nt(nt, io, n_threads);
 }
 
 void mp_idx_print_stat(const mp_idx_t *mi, int32_t max_occ)
@@ -162,7 +311,7 @@ void mp_idx_destroy(mp_idx_t *mi)
  * Index I/O
  */
 
-static int64_t mp_idx_is_idx(const char *fn)
+int64_t mp_idx_is_idx_file(const char *fn)
 {
 	int fd, is_idx = 0;
 	int64_t ret, off_end;
@@ -231,7 +380,7 @@ mp_idx_t *mp_idx_restore(const char *fn)
 mp_idx_t *mp_idx_load(const char *fn, const mp_idxopt_t *io, int32_t n_threads)
 {
 	int64_t is_idx;
-	is_idx = mp_idx_is_idx(fn);
+	is_idx = mp_idx_is_idx_file(fn);
 	if (is_idx < 0) return 0;
 	return is_idx? mp_idx_restore(fn) : mp_idx_build(fn, io, n_threads);
 }

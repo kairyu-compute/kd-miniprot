@@ -127,11 +127,16 @@ typedef const char *ksstr_t;
 	void rs_sort_##name(rstype_t *beg, rstype_t *end, int n_bits, int s) \
 	{ \
 		rstype_t *i; \
-		int size = 1<<n_bits, m = size - 1; \
+		int size = 1<<n_bits, m = size - 1, fb; \
 		rsbucket_##name##_t *k, b[1<<RS_MAX_BITS], *be = b + size; \
 		assert(n_bits <= RS_MAX_BITS); \
 		for (k = b; k != be; ++k) k->b = k->e = beg; \
 		for (i = beg; i != end; ++i) ++b[rskey(*i)>>s&m].e; \
+		fb = (int)(rskey(*beg)>>s&m); \
+		if (b[fb].e == end) { \
+			if (s) rs_sort_##name(beg, end, n_bits, s > n_bits? s - n_bits : 0); \
+			return; \
+		} \
 		for (k = b + 1; k != be; ++k) \
 			k->e += (k-1)->e - beg, k->b = (k-1)->e; \
 		for (k = b; k != be;) { \
@@ -158,7 +163,17 @@ typedef const char *ksstr_t;
 	void radix_sort_##name(rstype_t *beg, rstype_t *end) \
 	{ \
 		if (end - beg <= RS_MIN_SIZE) rs_insertsort_##name(beg, end); \
-		else rs_sort_##name(beg, end, RS_MAX_BITS, (sizeof_key - 1) * RS_MAX_BITS); \
+		else { \
+			unsigned long long first = (unsigned long long)rskey(*beg), diff = 0; \
+			rstype_t *p; \
+			int s = (sizeof_key - 1) * RS_MAX_BITS; \
+			for (p = beg + 1; p != end; ++p) \
+				diff |= first ^ (unsigned long long)rskey(*p); \
+			if (diff == 0) return; \
+			while (s > 0 && ((diff >> s) & ((1ULL << RS_MAX_BITS) - 1)) == 0) \
+				s -= RS_MAX_BITS; \
+			rs_sort_##name(beg, end, RS_MAX_BITS, s); \
+		} \
 	}
 
 #endif

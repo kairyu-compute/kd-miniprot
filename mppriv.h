@@ -61,11 +61,14 @@ int64_t mp_ntseq_spsc_get(const mp_ntdb_t *db, int32_t cid, int64_t st0, int64_t
 int64_t mp_ntseq_spsc_get_by_v(const mp_ntdb_t *nt, int32_t vid, int64_t st, int64_t en, uint8_t *ss);
 
 // from sketch.c
+void mp_sketch_nt4_core(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len, int32_t kmer, int32_t mod_bit, int32_t bbit, int64_t boff, int32_t do_sort_dedup, mp64_v *a);
 void mp_sketch_nt4(void *km, const uint8_t *seq, int64_t len, int32_t min_aa_len, int32_t kmer, int32_t mod_bit, int32_t bbit, int64_t boff, mp64_v *a);
 void mp_sketch_prot(void *km, const char *seq, int32_t len, int32_t kmer, int32_t mod_bit, mp64_v *a);
 
 // from index.c
 int32_t mp_idx_block2pos(const mp_idx_t *mi, uint32_t b);
+int64_t mp_idx_is_idx_file(const char *fn);
+mp_idx_t *mp_idx_build_from_nt(mp_ntdb_t *nt, const mp_idxopt_t *io, int32_t n_threads);
 
 // from hit.c
 int32_t mp_cal_chn_sc_ungap(int32_t n_a, const uint64_t *a, int32_t kmer);

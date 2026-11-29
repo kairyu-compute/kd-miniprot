@@ -1,14 +1,14 @@
-#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include "vizslaprot_io.h"
 #include "kvec-km.h"
 #include "mppriv.h"
 #include "kseq.h"
-KSEQ_DECLARE(gzFile)
+KSEQ_DECLARE(vizslaprot_gz_t *)
 
 struct mp_bseq_file_s {
-	gzFile fp;
+	vizslaprot_gz_t *fp;
 	kseq_t *ks;
 	mp_bseq1_t s;
 };
@@ -16,8 +16,8 @@ struct mp_bseq_file_s {
 mp_bseq_file_t *mp_bseq_open(const char *fn)
 {
 	mp_bseq_file_t *fp;
-	gzFile f;
-	f = fn && strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(0, "r");
+	vizslaprot_gz_t *f;
+	f = vizslaprot_io_open(fn);
 	if (f == 0) return 0;
 	fp = (mp_bseq_file_t*)calloc(1, sizeof(mp_bseq_file_t));
 	fp->fp = f;
@@ -28,7 +28,7 @@ mp_bseq_file_t *mp_bseq_open(const char *fn)
 void mp_bseq_close(mp_bseq_file_t *fp)
 {
 	kseq_destroy(fp->ks);
-	gzclose(fp->fp);
+	vizslaprot_io_close(fp->fp);
 	free(fp);
 }
 

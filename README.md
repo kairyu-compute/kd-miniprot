@@ -1,157 +1,53 @@
-[![Release](https://img.shields.io/github/v/release/lh3/miniprot)](https://github.com/lh3/miniprot/releases)
-[![BioConda Install](https://img.shields.io/conda/dn/bioconda/miniprot.svg?style=flag&label=BioConda%20install)](https://anaconda.org/bioconda/miniprot)
-[![Build Status](https://github.com/lh3/miniprot/actions/workflows/ci.yaml/badge.svg)](https://github.com/lh3/miniprot/actions)
-## <a name="started"></a>Getting Started
+# VizslaProt 0.1.0rc1
+
+VizslaProt is Kairyu Bio's ARM64-optimized `Canidae` DNA Genome Annotation flavor of upstream [lh3/miniprot](https://github.com/lh3/miniprot) `v0.18` (pinned commit `671db243f964a68bd724af11cd9964d840f29c43`, MIT License, Copyright (c) 2022- Dana-Farber Cancer Institute).
+
+VizslaProt keeps full drop-in command-line compatibility and produces 0 alignment diffs against stock `miniprot v0.18` at matched index parameters across PAF, GFF3, GFF-only, GTF, residue alignments, and binary `.mpi` index files.
+
+## What VizslaProt 0.1.0rc1 adds over stock miniprot v0.18
+
+1. **Portable ARM64 NEON and x86_64 SSE4.1 builds**: `Makefile` auto-detects `arm64`/`aarch64` (native `<arm_neon.h>` via `s2n-lite.h` and direct NEON `vbslq_u8` helpers, `-O3`, no `-march=native`) and `x86_64` (portable `-O3 -msse4.1`, optional `avx2=1` or `sse2only=1`).
+2. **`libdeflate`-accelerated `.fa.gz` and `.faa.gz` streaming**: `vizslaprot_io.c` adds parallel `libdeflate` BGZF block decompression (via `kt_for`) and bounded-memory single-member gzip decompression, with automatic streaming `zlib` fallback for arbitrarily large or multi-member streams and a runtime `VIZSLAPROT_FORCE_ZLIB=1` escape hatch.
+3. **Advisory `--memory-budget <SIZE>` sizing**: Parses budgets such as `512M`, `4G`, `8G`, or `16G`, computes exact memory requirements from the loaded genome size and contig lengths, preserves full sensitivity (`-M 1 -b 8`) when the budget fits, and otherwise steps modimiser sampling (`-M`) and query batch size (`-K`) while logging the exact sensitivity-versus-RAM trade-off and multi-part reference partitioning guidance when needed.
+4. **Zero-diff C optimizations**:
+   - Parallel bucket-partitioned index construction (`build_bidx`) and elimination of per-thread `km_tmp` overlap and redundant `memcpy`, cutting 20 Mb BGZF index peak physical RAM by ~20% while producing bit-for-bit identical `.mpi` files.
+   - Exact 4-bit genome sequence trimming and 2-base packing/unpacking with lookup-table reverse complementation in `ntseq.c`, plus SIMD `memchr` line scanning in `kseq.h`.
+   - Lazy 512-nt chunked sequence preparation for x-drop extension DP in `nasw-sse.c`, `restrict`-qualified register-carried DP loops, elimination of redundant first-pass radix sort during 2nd-round refinement (`bbit == 0`), and constant-byte skipping in `ksort.h`.
+
+## Building and Running
+
 ```sh
-# download and compile
-git clone https://github.com/lh3/miniprot
-cd miniprot && make
+# Build vizslaprot (auto-detects ARM64 NEON / x86_64 SSE4.1 and libdeflate)
+make vizslaprot
 
-# test file
-./miniprot test/DPP3-hs.gen.fa.gz test/DPP3-mm.pep.fa.gz > aln.paf        # PAF output
-./miniprot --gff test/DPP3-hs.gen.fa.gz test/DPP3-mm.pep.fa.gz > aln.gff  # GFF3+PAF output
+# Check version
+./vizslaprot --version
 
-# general command line: index and align in one go (-I sets max intron size based on genome size)
-./miniprot -Iut16 --gff genome.fna protein.faa > aln.gff
+# Run protein-to-genome annotation (identical output to stock miniprot v0.18)
+./vizslaprot --gff -t 4 ref.fa.gz proteins.faa.gz > aln.gff3
 
-# general command line: index first and then align (recommended)
-./miniprot -t16 -d genome.mpi genome.fna
-./miniprot -Iut16 --gff genome.mpi protein.faa > aln.gff
+# Advisory memory-budget mode (logs full-sensitivity fit or reduced-density trade-off)
+./vizslaprot --gff -t 4 --memory-budget 4G ref.fa.gz proteins.faa.gz > aln.gff3
 
-# minisplice integration with pre-trained model for vertebrate and insect
-wget -O https://zenodo.org/records/15670304/files/vi2-7k.tgz | tar zxf -
-minisplice predict -t16 -c vi2-7k.kan.cali vi2-7k.kan genome.fa.gz > score.tsv
-miniprot -Iut16 --gff -j2 --spsc=score.tsv genome.fa.gz proteins.faa > align.gff
+# Runtime escape hatch back to stock zlib gzread
+VIZSLAPROT_FORCE_ZLIB=1 ./vizslaprot --gff -t 4 ref.fa.gz proteins.faa.gz > aln.gff3
 
-# output format
-man ./miniprot.1
+# Build without libdeflate if unavailable
+make clean && make HAVE_LIBDEFLATE=0 vizslaprot
 ```
 
-## Table of Contents
+## Verification
 
-- [Getting Started](#started)
-- [Introduction](#intro)
-- [Users' Guide](#uguide)
-  - [Installation](#install)
-  - [Usage](#usage)
-  - [Algorithm overview](#algo)
-  - [Citing miniprot](#cite)
-- [Limitations](#limit)
+Run the differential parity and planted exon/intron/frame accuracy suite against a stock `miniprot v0.18` binary:
 
-## <a name="intro"></a>Introduction
-
-Miniprot aligns a protein sequence against a genome with affine gap penalty,
-splicing and frameshift. It is primarily intended for annotating protein-coding
-genes in a new species using known genes from other species. Miniprot is
-similar to [GeneWise][genewise] and [Exonerate][exonerate] in functionality but
-it can map proteins to whole genomes and is much faster at the residue
-alignment step.
-
-Miniprot is not optimized for mapping distant homologs because distant homologs
-are less informative to gene annotations. Nonetheless, it is still possible to
-tune seeding parameters to achieve higher sensitivity at the cost of
-performance.
-
-## <a name="uguide"></a>Users' Guide
-
-### <a name="install"></a>Installation
-
-Miniprot requires SSE2 or NEON instructions and only works on x86\_64 or ARM
-CPUs. It depends on [zlib][zlib] for parsing gzip'd input files. To compile
-miniprot, type `make` in the source code directory. This will produce a
-standalone executable `miniprot`. This executable is all you need to invoke
-miniprot.
-
-For some unknown reason, the default gcc-4.8.5 on CentOS 7 may compile a binary
-that is very slow on certain sequences but gcc-10.3.0 has more stable
-performance. If possible, use a more recent gcc to compile miniprot.
-
-### <a name="usage"></a>Usage
-
-To run miniprot, use
 ```sh
-miniprot -t8 ref-file protein.faa > output.paf
-```
-where `ref-file` can either be a genome in the FASTA format or a pre-built
-index generated by
-```sh
-miniprot -t8 -d ref.mpi ref.fna
-```
-Because miniprot indexing is slow and memory intensive, it is recommended to
-pre-build the index. FASTA input files can be optionally compressed with gzip.
-
-Miniprot outputs alignment in the protein PAF format. Different from the more
-common nucleotide PAF format, miniprot uses more CIGAR operators to encode
-introns and frameshifts. Please refer to the [manpage][manpage] for detailed explanation.
-
-For convenience, miniprot can also output GFF3 with option `--gff`:
-```sh
-miniprot -t8 --gff -d ref.mpi ref.fna > out.gff
-```
-The detailed alignment is embedded in `##PAF` lines in the GFF3 output. You can
-also get detailed residue alignment with `--aln`.
-
-If you are aligning proteins to a whole genome, it is recommended to add option
-`-I` to let miniprot automatically set the maximum intron size. You can also
-use `-G` to explicitly specify the max intron size.
-
-Miniprot can optionally take splice scores computed with [minisplice][minisplice].
-For vertebrate and insect which have pre-trained minisplice models,
-you can compute splice scores with minisplice and feed the scores to miniprot:
-```sh
-wget -O https://zenodo.org/records/15670304/files/vi2-7k.tgz | tar zxf -
-minisplice predict -t16 -c vi2-7k.kan.cali vi2-7k.kan genome.fa.gz > score.tsv
-miniprot -Iut16 --gff -j2 --spsc=score.tsv genome.fa.gz proteins.faa > align.gff
+python3 tests/ci_vizslaprot_parity.py --stock /path/to/stock-miniprot --vizslaprot ./vizslaprot
 ```
 
-### <a name="algo"></a>Algorithm overview
+## Upstream Miniprot Documentation and Citation
 
-1. Translate the reference genome to amino acids in six phases and filter out
-   ORFs shorter than 45bp. Reduce 20 amino acids to 13 distinct integers and
-   extract random open syncmers of 6aa in length. By default, miniprot selects
-   20% of 6-mers in average. For a reduced 6-mer at reference position `x`,
-   keep the 6-mer and `floor(x/256)` in a dense hash table. This concludes the
-   indexing step.
+VizslaProt builds directly on upstream `miniprot v0.18` (`https://github.com/lh3/miniprot`). See `miniprot.1` for the full reference manual and `THIRD_PARTY_NOTICES.md` for complete license attributions.
 
-2. Given a protein sequence as query, extract 6-mer syncmers on the protein,
-   look up the index for seed matches and apply minimap2-like chaining. This
-   first round of chaining is approximate as the reference positions have been
-   binned during indexing.
+If you use VizslaProt or miniprot, please cite the upstream miniprot paper:
 
-3. For each chain in step 2, redo seeding and chaining with sliding 5-mers from
-   both the reference and the protein in the original chain. Miniprot uses all
-   reduced 5-mers for this second round of chaining.
-
-4. Choose top 100 (see `-N`) chains. Filter out anchors around potential
-   introns or long gaps. Perform striped dynamic programming between remaining
-   anchors and also extend from the first or last anchors. This gives the final
-   alignment.
-
-### <a name="cite"></a>Citing miniprot
-
-If you use miniprot, please cite:
-
-> Li, H. (2023) Protein-to-genome alignment with miniprot. *Bioinformatics*, **39**, btad014 [[PMID: 36648328]][mp-pmid].
-
-The preprint is available at
-[arXiv:2210.08052](https://arxiv.org/abs/2210.08052), which
-additionally shows metrics on MetaEuk. Please note that the published paper
-evaluated miniprot-0.7. The latest version may report different numbers.
-
-## <a name="limit"></a>Limitations
-
-* The initial conditions of dynamic programming are not technically correct,
-  which may result in suboptimal residue alignment in rare cases.
-
-* Support for non-splicing alignment needs to be improved.
-
-[exonerate]: https://pubmed.ncbi.nlm.nih.gov/15713233/
-[genewise]: https://pubmed.ncbi.nlm.nih.gov/15123596/
-[mp-pmid]: https://pubmed.ncbi.nlm.nih.gov/36648328/
-[zlib]: https://zlib.net
-[paftools]: https://github.com/lh3/minimap2/blob/master/misc/paftools.js
-[minimap2]: https://github.com/lh3/minimap2
-[spaln]: https://github.com/ogotoh/spaln
-[spaln2]: https://pubmed.ncbi.nlm.nih.gov/22848105/
-[manpage]: https://lh3.github.io/miniprot/miniprot.html
-[minisplice]: https://github.com/lh3/minisplice
+> Li, H. (2023) Protein-to-genome alignment with miniprot. *Bioinformatics*, **39**, btad014 [PMID: 36648328](https://pubmed.ncbi.nlm.nih.gov/36648328/).

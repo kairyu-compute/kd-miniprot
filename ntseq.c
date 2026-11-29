@@ -1,11 +1,11 @@
 #include <string.h>
 #include <assert.h>
 #include <stdio.h>
-#include <zlib.h>
+#include "vizslaprot_io.h"
 #include "mppriv.h"
 #include "kalloc.h"
 #include "kseq.h"
-KSEQ_INIT2(, gzFile, gzread)
+KSEQ_INIT2(, vizslaprot_gz_t *, vizslaprot_io_read)
 
 #include "khashl-km.h"
 KHASHL_MAP_INIT(KH_LOCAL, mp_strmap_t, mp_strmap, kh_cstr_t, int32_t, kh_hash_str, kh_eq_str)
@@ -28,18 +28,19 @@ static void mp_ntseq_merge_name(mp_ntdb_t *nt)
 
 mp_ntdb_t *mp_ntseq_read(const char *fn)
 {
-	gzFile fp;
+	vizslaprot_gz_t *fp;
 	kseq_t *ks;
 	mp_ntdb_t *d = 0;
 	int64_t off = 0;
 
-	fp = gzopen(fn, "r");
+	fp = vizslaprot_io_open(fn);
 	if (fp == 0) return 0;
 	ks = kseq_init(fp);
 
 	d = Kcalloc(0, mp_ntdb_t, 1);
 	while (kseq_read(ks) >= 0) {
-		int64_t i, ltmp;
+		int64_t i = 0, slen = (int64_t)ks->seq.l, ltmp;
+		const uint8_t *s = (const uint8_t*)ks->seq.s;
 		mp_ctg_t *c;
 
 		// update mp_ntdb_t::ctg
@@ -50,26 +51,42 @@ mp_ntdb_t *mp_ntseq_read(const char *fn)
 		c = &d->ctg[d->n_ctg++];
 		c->name = mp_strdup(ks->name.s);
 		c->off = off;
-		c->len = ks->seq.l;
+		c->len = slen;
 
 		// update mp_ntdb_t::seq
-		ltmp = (d->l_seq + ks->seq.l + 1) >> 1 << 1;
+		ltmp = (d->l_seq + slen + 1) >> 1 << 1;
 		if (ltmp > d->m_seq) {
-			int64_t oldm = d->m_seq;
 			d->m_seq = ltmp;
 			kroundup64(d->m_seq);
 			d->seq = Krealloc(0, uint8_t, d->seq, d->m_seq >> 1);
-			memset(&d->seq[oldm>>1], 0, (d->m_seq - oldm) >> 1);
 		}
-		for (i = 0; i < ks->seq.l; ++i, ++off) {
-			uint8_t b = ns_tab_nt4[(uint8_t)ks->seq.s[i]];
-			d->seq[off >> 1] |= b << (off&1) * 4;
+		if (slen > 0 && (off & 1)) {
+			d->seq[off >> 1] = (uint8_t)((d->seq[off >> 1] & 0x0f) | (ns_tab_nt4[s[0]] << 4));
+			++i;
+			++off;
 		}
-		d->l_seq += ks->seq.l;
+		for (; i + 1 < slen; i += 2, off += 2) {
+			d->seq[off >> 1] = (uint8_t)(ns_tab_nt4[s[i]] | (ns_tab_nt4[s[i + 1]] << 4));
+		}
+		if (i < slen) {
+			d->seq[off >> 1] = ns_tab_nt4[s[i]];
+			++off;
+		}
+		d->l_seq += slen;
 	}
 
 	kseq_destroy(ks);
-	gzclose(fp);
+	vizslaprot_io_close(fp);
+	if (d->seq && d->l_seq > 0) {
+		int64_t exact_bytes = (d->l_seq + 1) >> 1;
+		if ((d->m_seq >> 1) > exact_bytes) {
+			uint8_t *shrunk = (uint8_t*)realloc(d->seq, (size_t)exact_bytes);
+			if (shrunk) {
+				d->seq = shrunk;
+				d->m_seq = exact_bytes << 1;
+			}
+		}
+	}
 	mp_ntseq_merge_name(d);
 	if (mp_verbose >= 3)
 		fprintf(stderr, "[M::%s@%.3f*%.2f] read %ld bases in %d contigs\n", __func__, mp_realtime(), mp_percent_cpu(), (long)d->l_seq, d->n_ctg);
@@ -88,19 +105,39 @@ void mp_ntseq_destroy(mp_ntdb_t *db)
 
 int64_t mp_ntseq_get(const mp_ntdb_t *db, int32_t cid, int64_t st, int64_t en, int32_t rev, uint8_t *seq)
 {
-	int64_t i, s, e, k;
+	static const uint8_t nt4_comp[16] = { 3, 2, 1, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+	int64_t i, s, e, k = 0;
+	const uint8_t *packed = db->seq;
 	if (cid >= db->n_ctg || cid < 0) return -1;
 	if (en < 0 || en > db->ctg[cid].len) en = db->ctg[cid].len;
 	s = db->ctg[cid].off + st;
 	e = db->ctg[cid].off + en;
 	if (!rev) {
-		for (i = s, k = 0; i < e; ++i)
-			seq[k++] = db->seq[i>>1] >> ((i&1) * 4) & 0xf;
-	} else {
-		for (i = e - 1, k = 0; i >= s; --i) {
-			uint8_t c = db->seq[i>>1] >> ((i&1) * 4) & 0xf;
-			seq[k++] = c >= 4? c : 3 - c;
+		i = s;
+		if (i < e && (i & 1)) {
+			seq[k++] = (packed[i >> 1] >> 4) & 0xf;
+			++i;
 		}
+		for (; i + 1 < e; i += 2) {
+			uint8_t b = packed[i >> 1];
+			seq[k++] = b & 0xf;
+			seq[k++] = b >> 4;
+		}
+		if (i < e)
+			seq[k++] = packed[i >> 1] & 0xf;
+	} else {
+		i = e - 1;
+		if (i >= s && !(i & 1)) {
+			seq[k++] = nt4_comp[packed[i >> 1] & 0xf];
+			--i;
+		}
+		for (; i - 1 >= s; i -= 2) {
+			uint8_t b = packed[i >> 1];
+			seq[k++] = nt4_comp[b >> 4];
+			seq[k++] = nt4_comp[b & 0xf];
+		}
+		if (i >= s)
+			seq[k++] = nt4_comp[packed[i >> 1] >> 4];
 	}
 	return k;
 }
@@ -233,13 +270,13 @@ int32_t mp_ntseq_name2id(const mp_ntdb_t *nt, const char *name)
 
 int32_t mp_ntseq_read_spsc(mp_ntdb_t *nt, const char *fn, int32_t max_sc)
 {
-	gzFile fp;
+	vizslaprot_gz_t *fp;
 	kstring_t str = {0,0,0};
 	kstream_t *ks;
 	int32_t dret, j;
 	int64_t n_read = 0;
 
-	fp = fn && strcmp(fn, "-") != 0? gzopen(fn, "rb") : gzdopen(0, "rb");
+	fp = vizslaprot_io_open(fn);
 	if (fp == 0) return -1;
 	if (max_sc > 63) max_sc = 63;
 	mp_ntseq_index_name(nt);
@@ -284,7 +321,8 @@ int32_t mp_ntseq_read_spsc(mp_ntdb_t *nt, const char *fn, int32_t max_sc)
 		}
 	}
 	ks_destroy(ks);
-	gzclose(fp);
+	vizslaprot_io_close(fp);
+	free(str.s);
 	for (j = 0; j < nt->n_ctg * 2; ++j) {
 		mp_spsc_t *s = &nt->spsc[j];
 		if (s->n > 0)

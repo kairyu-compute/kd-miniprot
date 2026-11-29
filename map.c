@@ -29,6 +29,12 @@ void mp_tbuf_destroy(mp_tbuf_t *b)
 	free(b);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MP_PREFETCH_R(addr) __builtin_prefetch((addr), 0, 1)
+#else
+#define MP_PREFETCH_R(addr) ((void)0)
+#endif
+
 static void mp_refine_reg(void *km, const mp_idx_t *mi, const mp_mapopt_t *opt, const char *aa, int32_t l_aa, mp_reg1_t *r, int32_t extl, int32_t extr)
 {
 	const mp_idxopt_t *io = &mi->opt;
@@ -42,7 +48,8 @@ static void mp_refine_reg(void *km, const mp_idx_t *mi, const mp_mapopt_t *opt, 
 	ae = r->ve + extr < ctg_len? r->ve + extr : ctg_len;
 	nt = Kmalloc(km, uint8_t, ae - as);
 	l_nt = mp_ntseq_get(mi->nt, r->vid>>1, r->vid&1? ctg_len - ae : as, r->vid&1? ctg_len - as : ae, r->vid&1, nt);
-	mp_sketch_nt4(km, nt, l_nt, io->min_aa_len, kmer, 0, 0, 0, &sd);
+	/* bbit==0 guarantees strictly unique lower-32 positions, so skip redundant sort before merging sd_aa */
+	mp_sketch_nt4_core(km, nt, l_nt, io->min_aa_len, kmer, 0, 0, 0, 0, &sd);
 	kfree(km, nt);
 	mp_sketch_prot(km, aa, l_aa, kmer, 0, &sd_aa);
 	for (i = 0; i < sd_aa.n; ++i)
@@ -161,17 +168,28 @@ mp_reg1_t *mp_map(const mp_idx_t *mi, int qlen, const char *seq, int *n_reg, mp_
 	} else max_occ = opt->max_occ;
 
 	for (i = 0; i < sd.n; ++i) {
-		int64_t en = (sd.a[i]>>32) + 1 < n_kmer? mi->ki[(sd.a[i]>>32) + 1] : mi->n_kb;
-		int64_t n = en - mi->ki[sd.a[i]>>32];
-		if (n <= max_occ) n_a += n;
+		uint64_t key = sd.a[i] >> 32;
+		int64_t en;
+		if (i + 4 < sd.n) MP_PREFETCH_R(&mi->ki[sd.a[i + 4] >> 32]);
+		en = key + 1 < (uint64_t)n_kmer? mi->ki[key + 1] : mi->n_kb;
+		{
+			int64_t n = en - mi->ki[key];
+			if (n <= max_occ) n_a += n;
+		}
 	}
 	a = Kmalloc(km, uint64_t, n_a);
 	for (i = 0, k = 0; i < sd.n; ++i) {
-		int64_t j, st = mi->ki[sd.a[i]>>32];
-		int64_t en = (sd.a[i]>>32) + 1 < n_kmer? mi->ki[(sd.a[i]>>32) + 1] : mi->n_kb;
-		if (en - st <= max_occ)
+		uint64_t key = sd.a[i] >> 32;
+		int64_t j, st, en;
+		if (i + 4 < sd.n) MP_PREFETCH_R(&mi->ki[sd.a[i + 4] >> 32]);
+		st = mi->ki[key];
+		en = key + 1 < (uint64_t)n_kmer? mi->ki[key + 1] : mi->n_kb;
+		if (en - st <= max_occ) {
+			uint32_t qpos = (uint32_t)sd.a[i];
+			const uint32_t *kb = mi->kb;
 			for (j = st; j < en; ++j)
-				a[k++] = (uint64_t)mi->kb[j] << 32 | (uint32_t)sd.a[i];
+				a[k++] = (uint64_t)kb[j] << 32 | qpos;
+		}
 	}
 	kfree(km, sd.a);
 	radix_sort_mp64(a, a + n_a);
